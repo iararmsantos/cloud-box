@@ -1,11 +1,21 @@
 package com.dgb.cloudbox.entity;
 
 import com.dgb.cloudbox.exception.InvalidStatusTransitionException;
-import jakarta.persistence.*;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Version;
 import jakarta.validation.constraints.NotNull;
-import lombok.*;
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 import org.hibernate.annotations.CreationTimestamp;
-
 import java.time.LocalDateTime;
 
 @Getter
@@ -41,7 +51,9 @@ public class VirtualMachine {
 
     private LocalDateTime lastStatusChangedAt;
 
-    // in VirtualMachine
+    @Version
+    private Long version;
+
     public void start() {
         if (status == VmStatus.RUNNING) return;
         transitionTo(VmStatus.RUNNING);

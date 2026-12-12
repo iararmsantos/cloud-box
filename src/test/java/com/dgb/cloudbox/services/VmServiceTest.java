@@ -9,33 +9,49 @@ import com.dgb.cloudbox.exception.ResourceNotFoundException;
 import com.dgb.cloudbox.objectmother.VirtualMachineObjectMother;
 import com.dgb.cloudbox.objectmother.VmRequestObjectMother;
 import com.dgb.cloudbox.repository.VmRepository;
+import com.dgb.cloudbox.service.VmAuditEventService;
 import com.dgb.cloudbox.service.VmService;
 import org.apache.coyote.BadRequestException;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-
+import org.springframework.data.domain.*;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.test.util.ReflectionTestUtils;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
-
 import static org.hibernate.validator.internal.util.Contracts.assertNotNull;
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 public class VmServiceTest {
     @Mock
     VmRepository vmRepository;
 
+    @Mock
+    VmAuditEventService vmAuditEventService;
+
     @InjectMocks
     private VmService vmService;
 
     @Test
+    @DisplayName("createVm should save a virtual machine")
     void createVm_shouldSaveVmWithProvisioningStatusAndMappedFields() {
         // Arrange
         VmRequest request = VmRequestObjectMother.createDefault();
@@ -54,13 +70,15 @@ public class VmServiceTest {
                 () -> assertEquals(VmStatus.PROVISIONING, saved.getStatus()),
                 () -> assertEquals(request.getName(), saved.getName()),
                 () -> assertEquals(request.getCpuCores(), saved.getCpuCores()),
-                () -> assertEquals(request.getMemoryGb(), saved.getMemoryGb())
-                // ...remaining request fields
+                () -> assertEquals(request.getMemoryGb(), saved.getMemoryGb()),
+                () -> assertEquals(request.getCustomerId(), saved.getCustomerId()),
+                () -> assertEquals(request.getStatus(), saved.getStatus())
         );
         verifyNoMoreInteractions(vmRepository);
     }
 
     @Test
+    @DisplayName("createVm should return virtual machine response")
     void createVm_shouldReturnResponseBuiltFromSavedEntity() {
         // Arrange
         VmRequest request = VmRequestObjectMother.createDefault();
@@ -84,26 +102,66 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("getAllVms should return a list of virtual machine response")
     void getAllVms_shouldReturnListOfVmResponse() {
         // Arrange
-        VirtualMachine persisted = VirtualMachineObjectMother.createDefault();
+        Pageable pageable = PageRequest.of(0, 10, Sort.by(Sort.Direction.ASC, "createdAt"));
 
-        when(vmRepository.findAll())
-                .thenReturn(List.of(persisted));
+        List<VirtualMachine> vms = VirtualMachineObjectMother.mockEntityList();
+        Page<VirtualMachine> vmPage = new PageImpl<>(List.of(vms.get(0), vms.get(1)), pageable, 2);
+
+        when(vmRepository.search(null, null, pageable)).thenReturn(vmPage);
 
         // Act
-        List<VmResponse> result = vmService.getAllVms();
+        Page<VmResponse> result = vmService.getAllVms(null, null, pageable);
 
         // Assert
+        verify(vmRepository).search(null, null, pageable);
+
+        VirtualMachine first = vms.get(0);
+        VirtualMachine second = vms.get(1);
+
         assertAll(
                 () -> assertNotNull(result),
-                () -> assertEquals(persisted.getId(), result.getFirst().getId()),
-                () -> assertEquals(persisted.getStatus(), result.getFirst().getStatus()),
-                () -> assertEquals(persisted.getName(), result.getFirst().getName())
+                () -> assertEquals(2, result.getContent().size()),
+                () -> assertEquals(2, result.getTotalElements()),
+                () -> assertEquals(0, result.getNumber()),
+                () -> assertEquals(10, result.getSize()),
+
+                () -> assertEquals(first.getName(), result.getContent().getFirst().getName()),
+                () -> assertEquals(first.getCpuCores(), result.getContent().getFirst().getCpuCores()),
+                () -> assertEquals(first.getStatus(), result.getContent().getFirst().getStatus()),
+
+                () -> assertEquals(second.getName(), result.getContent().get(1).getName()),
+                () -> assertEquals(second.getCpuCores(), result.getContent().get(1).getCpuCores()),
+                () -> assertEquals(second.getStatus(), result.getContent().get(1).getStatus())
         );
     }
 
     @Test
+    @DisplayName("getAllVms should return empty when no vms found")
+    void getAllVms_noResults_returnsEmptyPage() {
+        Pageable pageable = PageRequest.of(0, 10);
+        when(vmRepository.search(null, null, pageable)).thenReturn(Page.empty(pageable));
+
+        Page<VmResponse> result = vmService.getAllVms(null, null, pageable);
+
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    @DisplayName("getAllVms should return filtered virtual machine when filters was requested")
+    void getAllVms_withFilters_passesFiltersToRepository() {
+        Pageable pageable = PageRequest.of(0, 10);
+        when(vmRepository.search(5L, VmStatus.RUNNING, pageable)).thenReturn(Page.empty(pageable));
+
+        vmService.getAllVms(5L, VmStatus.RUNNING, pageable);
+
+        verify(vmRepository).search(5L, VmStatus.RUNNING, pageable);
+    }
+
+    @Test
+    @DisplayName("getVm should return a virtual machine response")
     void getVm_shouldReturnResponse() throws BadRequestException {
         // Arrange
         VirtualMachine persisted = VirtualMachineObjectMother.createDefault();
@@ -124,6 +182,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("getVm should throw bad request when id is null")
     void getVm_shouldThrowBadRequest_whenIdIsNull() {
         // Act + Assert
         BadRequestException ex = assertThrows(BadRequestException.class,
@@ -134,6 +193,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("getVm should throw resource not found when vm does not exist")
     void getVm_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -149,6 +209,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should throw bad request when request is null")
     void updateVm_shouldThrowBadRequest_whenRequestIsNull() {
         // Act + Assert
         BadRequestException ex = assertThrows(BadRequestException.class,
@@ -159,6 +220,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should throw bad request when id is null")
     void updateVm_shouldThrowBadRequest_whenIdIsNull() {
         // Arrange
         VmRequest request = VmRequestObjectMother.createDefault();
@@ -172,6 +234,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should throw bad request when id and request are null")
     void updateVm_shouldCheckRequestBeforeId_whenBothAreNull() {
         // Documents the validation order
         BadRequestException ex = assertThrows(BadRequestException.class,
@@ -182,6 +245,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should throw resource not found when vm does not exist")
     void updateVm_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -198,17 +262,20 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should update existing entity and save it")
     void updateVm_shouldUpdateExistingEntityAndSaveIt() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine existing = VirtualMachineObjectMother.createDefault();
         existing.setId(id);
+        ReflectionTestUtils.setField(existing, "version", 5L);
 
         // A request whose values differ from the existing entity
         VmRequest request = VmRequestObjectMother.createDefault();
+        request.setVersion(5L);
 
         when(vmRepository.findById(id)).thenReturn(Optional.of(existing));
-        when(vmRepository.save(any(VirtualMachine.class)))
+        when(vmRepository.saveAndFlush(any(VirtualMachine.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
         // Act
@@ -216,7 +283,7 @@ public class VmServiceTest {
 
         // Assert - saved entity
         ArgumentCaptor<VirtualMachine> captor = ArgumentCaptor.forClass(VirtualMachine.class);
-        verify(vmRepository).save(captor.capture());
+        verify(vmRepository).saveAndFlush(captor.capture());
         VirtualMachine saved = captor.getValue();
 
         assertAll(
@@ -231,7 +298,10 @@ public class VmServiceTest {
         assertAll(
                 () -> assertNotNull(result),
                 () -> assertEquals(id, result.getId()),
-                () -> assertEquals(request.getName(), result.getName())
+                () -> assertEquals(request.getName(), result.getName()),
+                () -> assertEquals(request.getCpuCores(), saved.getCpuCores()),
+                () -> assertEquals(request.getMemoryGb(), saved.getMemoryGb()),
+                () -> assertEquals(request.getCustomerId(), saved.getCustomerId())
         );
 
         verify(vmRepository).findById(id);
@@ -239,18 +309,20 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should return virtual machine response from saved entity")
     void updateVm_shouldReturnResponseBuiltFromSavedEntity() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine existing = VirtualMachineObjectMother.createDefault();
         VmRequest request = VmRequestObjectMother.createDefault();
+        existing.setVersion(request.getVersion());
 
         // Repository returns a different instance, proving the response
         // comes from save()'s return value and not from the entity passed in
         VirtualMachine persisted = VirtualMachineObjectMother.createDefault();
 
         when(vmRepository.findById(id)).thenReturn(Optional.of(existing));
-        when(vmRepository.save(any(VirtualMachine.class))).thenReturn(persisted);
+        when(vmRepository.saveAndFlush(any(VirtualMachine.class))).thenReturn(persisted);
 
         // Act
         VmResponse result = vmService.updateVm(id, request);
@@ -260,6 +332,45 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("updateVm should lock when version is stale")
+    void updateVm_staleVersion_throwsOptimisticLockingFailure() {
+        // Arrange
+        VirtualMachine entity = VirtualMachineObjectMother.createDefault(1, VmStatus.RUNNING);
+        ReflectionTestUtils.setField(entity, "version", 5L);
+
+        // Act
+        when(vmRepository.findById(1L)).thenReturn(Optional.of(entity));
+
+        VmRequest request = VmRequestObjectMother.createDefault();
+        request.setVersion(3L);   // client saw an old version
+
+        // Assert
+        assertThrows(ObjectOptimisticLockingFailureException.class,
+                () -> vmService.updateVm(1L, request));
+
+        verify(vmRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("updateVm should succeed when version is matching")
+    void updateVm_matchingVersion_succeeds() {
+        // Arrange
+        VirtualMachine entity = VirtualMachineObjectMother.createDefault(1, VmStatus.RUNNING);
+        ReflectionTestUtils.setField(entity, "version", 5L);
+
+        // Act
+        when(vmRepository.findById(1L)).thenReturn(Optional.of(entity));
+        when(vmRepository.saveAndFlush(any(VirtualMachine.class))).thenReturn(entity);
+
+        VmRequest request = VmRequestObjectMother.createDefault();
+        request.setVersion(5L);
+
+        // Assert
+        assertDoesNotThrow(() -> vmService.updateVm(1L, request));
+    }
+
+    @Test
+    @DisplayName("deleteVm should delete vm when it exist")
     void deleteVm_shouldDeleteVm_WhenVmExists() throws BadRequestException {
         // Arrange
         Long vmId = 999L;
@@ -277,6 +388,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("deleteVm should throw bad request when id is null")
     void deleteVm_shouldThrowBadRequest_whenIdIsNull() {
         // Act + Assert
         BadRequestException ex = assertThrows(BadRequestException.class,
@@ -287,6 +399,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("deleteVm should throw resource not found when vm does not exist")
     void deleteVm_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -302,11 +415,13 @@ public class VmServiceTest {
     }
 
     @Test
-    void start_shouldUpdateStatusToRunning_WhenStatusStopped() {
+    @DisplayName("start should update status from stopped to running")
+    void start_shouldUpdateStatusToRunning_WhenStatusStopped() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.STOPPED);
         vm.setId(id);
+
         when(vmRepository.findById(id)).thenReturn(Optional.of(vm));
 
         // Act
@@ -319,6 +434,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("start should throw resource not found when vm does not exist")
     void start_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -334,7 +450,8 @@ public class VmServiceTest {
     }
 
     @Test
-    void start_shouldReturnRunningResponseWithoutChanges_whenAlreadyRunning() {
+    @DisplayName("start should not update status when it is already running")
+    void start_shouldReturnRunningResponseWithoutChanges_whenAlreadyRunning() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.RUNNING);
@@ -351,6 +468,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("start should propagate invalid transition when status is provisioning")
     void start_shouldPropagateInvalidTransition_whenProvisioning() {
         // Arrange
         Long id = 1L;
@@ -364,7 +482,8 @@ public class VmServiceTest {
     }
 
     @Test
-    void stop_shouldUpdateStatusToStopped_WhenStatusRunning() {
+    @DisplayName("stop should update status from running to stopped")
+    void stop_shouldUpdateStatusToStopped_WhenStatusRunning() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.RUNNING);
@@ -381,6 +500,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("stop should throw resource not found when vm does not exist")
     void stop_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -396,7 +516,8 @@ public class VmServiceTest {
     }
 
     @Test
-    void stop_shouldReturnStoppedResponseWithoutChanges_whenAlreadyStopped() {
+    @DisplayName("stop should not update status when already stopped")
+    void stop_shouldReturnStoppedResponseWithoutChanges_whenAlreadyStopped() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.STOPPED);
@@ -413,7 +534,8 @@ public class VmServiceTest {
     }
 
     @Test
-    void provisioned_shouldUpdateStatusToStopped() {
+    @DisplayName("provisioned should update status from provisioning to stopped")
+    void markProvisioned_shouldUpdateStatusToStopped() throws BadRequestException {
         // Arrange
         Long id = 1L;
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.PROVISIONING);
@@ -430,6 +552,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("markProvisioned should throw resource not found when vm does not exist")
     void markProvisioned_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
@@ -445,6 +568,7 @@ public class VmServiceTest {
     }
 
     @Test
+    @DisplayName("markProvisioned should propagate invalid transition when status is running")
     void markProvisioned_shouldPropagateInvalidTransition_whenRunning() {
         // Arrange
         Long id = 1L;

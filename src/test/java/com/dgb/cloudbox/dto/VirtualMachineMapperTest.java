@@ -5,19 +5,27 @@ import com.dgb.cloudbox.entity.VmStatus;
 import com.dgb.cloudbox.objectmother.VirtualMachineObjectMother;
 import com.dgb.cloudbox.objectmother.VmRequestObjectMother;
 import com.dgb.cloudbox.objectmother.VmResponseObjectMother;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-
 import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Test Virtual Machine Mapper.
+ *
+ * @author Iara Santos
+ */
 
 class VirtualMachineMapperTest {
     @Test
+    @DisplayName("mapTo should return null when request is null")
     void mapTo_whenRequestIsNull_returnsNull() {
         // Act / Assert
         assertThat(VirtualMachineMapper.mapTo((VmRequest) null)).isNull();
     }
 
     @Test
-    void mapTo_whenRequestDtoIsValid_mapsAllFields() {
+    @DisplayName("mapTo should mapped field when request is valid")
+    void mapTo_whenRequestIsValid_mapsAllFields() {
         // Arrange
         VmRequest request = VmRequestObjectMother.createDefault();
 
@@ -34,13 +42,15 @@ class VirtualMachineMapperTest {
     }
 
     @Test
+    @DisplayName("mapTo should return null when response is null")
     void mapTo_whenResponseIsNull_returnsNull() {
         // Act / Assert
         assertThat(VirtualMachineMapper.mapTo((VmResponse) null)).isNull();
     }
 
     @Test
-    void mapTo_whenResponseDtoIsValid_mapsAllFields() {
+    @DisplayName("mapTo should mapped field when response is valid")
+    void mapTo_whenResponseIsValid_mapsAllFields() {
         // Arrange
         VmResponse response = VmResponseObjectMother.createDefault();
 
@@ -57,7 +67,8 @@ class VirtualMachineMapperTest {
     }
 
     @Test
-    void updateEntity_whenResponseDtoIsValid_mapsAllFields() {
+    @DisplayName("updateEntity should mapped fields when request is valid")
+    void updateEntity_whenRequestIsValid_mapsAllFields() {
         // Arrange
         VmRequest request = VmRequestObjectMother.createDefault();
         VirtualMachine target = VirtualMachineObjectMother.createWithStatus(VmStatus.PROVISIONING);

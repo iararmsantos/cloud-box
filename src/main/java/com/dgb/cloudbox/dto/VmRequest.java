@@ -24,5 +24,9 @@ public class VmRequest {
     @Min(value = 0)
     private Integer memoryGb;
 
+    @Builder.Default
     private VmStatus status = VmStatus.PROVISIONING;
+
+    @NotNull
+    private Long version;
 }

@@ -19,3 +19,9 @@ spring:
     schemas: cloud_box_service
     user: root
     password: root
+
+logging:
+  level:
+    org:
+      springframework:
+        security: DEBUG

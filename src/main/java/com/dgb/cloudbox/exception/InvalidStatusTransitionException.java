@@ -3,6 +3,11 @@ package com.dgb.cloudbox.exception;
 import com.dgb.cloudbox.entity.VmStatus;
 import lombok.Getter;
 
+/**
+ * Handle invalid status transitions.
+ *
+ * @author Iara Santos
+ */
 @Getter
 public class InvalidStatusTransitionException extends RuntimeException{
 
