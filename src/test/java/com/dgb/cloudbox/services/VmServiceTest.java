@@ -1,17 +1,25 @@
 package com.dgb.cloudbox.services;
 
+import com.dgb.cloudbox.config.RabbitConfig;
 import com.dgb.cloudbox.dto.VmRequest;
 import com.dgb.cloudbox.dto.VmResponse;
 import com.dgb.cloudbox.entity.VirtualMachine;
 import com.dgb.cloudbox.entity.VmStatus;
 import com.dgb.cloudbox.exception.InvalidStatusTransitionException;
 import com.dgb.cloudbox.exception.ResourceNotFoundException;
+import com.dgb.cloudbox.messaging.OutboxEvent;
+import com.dgb.cloudbox.messaging.ProcessedEvent;
+import com.dgb.cloudbox.messaging.ProvisionVmCommand;
 import com.dgb.cloudbox.objectmother.VirtualMachineObjectMother;
 import com.dgb.cloudbox.objectmother.VmRequestObjectMother;
+import com.dgb.cloudbox.repository.OutboxEventRepository;
+import com.dgb.cloudbox.repository.ProcessedEventRepository;
 import com.dgb.cloudbox.repository.VmRepository;
 import com.dgb.cloudbox.service.VmAuditEventService;
 import com.dgb.cloudbox.service.VmService;
 import org.apache.coyote.BadRequestException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -19,9 +27,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.*;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -33,6 +46,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -47,32 +61,62 @@ public class VmServiceTest {
     @Mock
     VmAuditEventService vmAuditEventService;
 
+    @Mock
+    private RabbitTemplate rabbitTemplate;
+
+    @Mock
+    private OutboxEventRepository outboxEventRepository;
+
+    @Mock
+    private ProcessedEventRepository processedEventRepository;
+
     @InjectMocks
     private VmService vmService;
 
+    @BeforeEach
+    void setUpSynchronization() {
+        TransactionSynchronizationManager.initSynchronization();
+    }
+
+    @AfterEach
+    void clearSynchronization() {
+        TransactionSynchronizationManager.clearSynchronization();
+    }
+
     @Test
-    @DisplayName("createVm should save a virtual machine")
+    @DisplayName("createVm should save a virtual machine and an outbox event")
     void createVm_shouldSaveVmWithProvisioningStatusAndMappedFields() {
         // Arrange
+        Long id = 1L;
         VmRequest request = VmRequestObjectMother.createDefault();
         when(vmRepository.save(any(VirtualMachine.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
+                .thenAnswer(invocation -> {
+                    VirtualMachine vm = invocation.getArgument(0);
+                    vm.setId(id);
+                    return vm;
+                });
 
         // Act
-        vmService.createVm(request);
+        VmResponse response = vmService.createVm(request);
 
         // Assert
-        ArgumentCaptor<VirtualMachine> captor = ArgumentCaptor.forClass(VirtualMachine.class);
-        verify(vmRepository).save(captor.capture());
-        VirtualMachine saved = captor.getValue();
+        ArgumentCaptor<VirtualMachine> vmCaptor = ArgumentCaptor.forClass(VirtualMachine.class);
+        verify(vmRepository).save(vmCaptor.capture());
+        VirtualMachine savedVm = vmCaptor.getValue();
+
+        ArgumentCaptor<OutboxEvent> eventCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxEventRepository).save(eventCaptor.capture());
+        OutboxEvent event = eventCaptor.getValue();
 
         assertAll(
-                () -> assertEquals(VmStatus.PROVISIONING, saved.getStatus()),
-                () -> assertEquals(request.getName(), saved.getName()),
-                () -> assertEquals(request.getCpuCores(), saved.getCpuCores()),
-                () -> assertEquals(request.getMemoryGb(), saved.getMemoryGb()),
-                () -> assertEquals(request.getCustomerId(), saved.getCustomerId()),
-                () -> assertEquals(request.getStatus(), saved.getStatus())
+                () -> assertEquals(id, response.getId()),
+                () -> assertEquals(id, event.getVmId()),
+                () -> assertNotNull(event.getEventId()),
+                () -> assertEquals(VmStatus.PROVISIONING, savedVm.getStatus()),
+                () -> assertEquals(request.getName(), savedVm.getName()),
+                () -> assertEquals(request.getCpuCores(), savedVm.getCpuCores()),
+                () -> assertEquals(request.getMemoryGb(), savedVm.getMemoryGb()),
+                () -> assertEquals(request.getCustomerId(), savedVm.getCustomerId())
         );
         verifyNoMoreInteractions(vmRepository);
     }
@@ -99,6 +143,33 @@ public class VmServiceTest {
                 () -> assertEquals(persisted.getStatus(), result.getStatus()),
                 () -> assertEquals(persisted.getName(), result.getName())
         );
+    }
+
+    @Test
+    @DisplayName("createVm should not publish when the transaction rolls back")
+    void createVm_shouldNotPublish_whenRolledBack() {
+        when(vmRepository.save(any(VirtualMachine.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        vmService.createVm(VmRequestObjectMother.createDefault());
+
+        TransactionSynchronizationManager.getSynchronizations()
+                .forEach(s -> s.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
+
+        verifyNoInteractions(rabbitTemplate);
+    }
+
+    @Test
+    @DisplayName("createVm should not register a publish when save fails")
+    void createVm_shouldNotRegisterPublish_whenSaveFails() {
+        when(vmRepository.save(any(VirtualMachine.class)))
+                .thenThrow(new DataIntegrityViolationException("save failed"));
+
+        assertThrows(DataIntegrityViolationException.class,
+                () -> vmService.createVm(VmRequestObjectMother.createDefault()));
+
+        assertTrue(TransactionSynchronizationManager.getSynchronizations().isEmpty());
+        verifyNoInteractions(rabbitTemplate);
     }
 
     @Test
@@ -538,12 +609,13 @@ public class VmServiceTest {
     void markProvisioned_shouldUpdateStatusToStopped() throws BadRequestException {
         // Arrange
         Long id = 1L;
+        String eventId = "abc99";
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.PROVISIONING);
         vm.setId(id);
         when(vmRepository.findById(id)).thenReturn(Optional.of(vm));
 
         // Act
-        VmResponse result = vmService.markProvisioned(id);
+        VmResponse result = vmService.markProvisioned(id, eventId);
 
         // Assert
         assertEquals(VmStatus.STOPPED, vm.getStatus());
@@ -556,11 +628,12 @@ public class VmServiceTest {
     void markProvisioned_shouldThrowResourceNotFound_whenVmDoesNotExist() {
         // Arrange
         Long id = 99L;
+        String eventId = "abc99";
         when(vmRepository.findById(id)).thenReturn(Optional.empty());
 
         // Act + Assert
         ResourceNotFoundException ex = assertThrows(ResourceNotFoundException.class,
-                () -> vmService.markProvisioned(id));
+                () -> vmService.markProvisioned(id, eventId));
 
         assertEquals("Virtual Machine with id 99 not found", ex.getMessage());
         verify(vmRepository).findById(id);
@@ -572,12 +645,29 @@ public class VmServiceTest {
     void markProvisioned_shouldPropagateInvalidTransition_whenRunning() {
         // Arrange
         Long id = 1L;
+        String eventId = "abc99";
         VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.RUNNING);
         vm.setId(id);
         when(vmRepository.findById(id)).thenReturn(Optional.of(vm));
 
         // Act + Assert
-        assertThrows(InvalidStatusTransitionException.class, () -> vmService.markProvisioned(id));
+        assertThrows(InvalidStatusTransitionException.class, () -> vmService.markProvisioned(id, eventId));
         assertEquals(VmStatus.RUNNING, vm.getStatus());
+    }
+
+    @Test
+    @DisplayName("markProvisioned should stop before any change when the event is a duplicate")
+    void markProvisioned_shouldNotChangeVm_whenEventIsDuplicate() {
+        VirtualMachine vm = VirtualMachineObjectMother.createWithStatus(VmStatus.PROVISIONING);
+        when(vmRepository.findById(1L)).thenReturn(Optional.of(vm));
+        when(processedEventRepository.saveAndFlush(any(ProcessedEvent.class)))
+                .thenThrow(new DataIntegrityViolationException("duplicate event"));
+
+        assertThrows(DataIntegrityViolationException.class,
+                () -> vmService.markProvisioned(1L, "abc99"));
+
+        assertEquals(VmStatus.PROVISIONING, vm.getStatus());
+        verify(vmRepository, never()).flush();
+        verifyNoInteractions(vmAuditEventService);
     }
 }

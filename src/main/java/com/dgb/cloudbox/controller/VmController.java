@@ -153,16 +153,6 @@ public class VmController {
         return ResponseEntity.status(HttpStatus.OK).body(vmService.stop(id));
     }
 
-    @PostMapping("/{id}/provisioned")
-    @Operation(responses = {
-            @ApiResponse(responseCode = "200", description = "VM provisioned"),
-            @ApiResponse(responseCode = "404", description = "VM not found"),
-            @ApiResponse(responseCode = "409", description = "VM cannot be provisioned in its current state")
-    })
-    public ResponseEntity<VmResponse> provisioned(@PathVariable Long id) throws BadRequestException {
-        return ResponseEntity.status(HttpStatus.OK).body(vmService.markProvisioned(id));
-    }
-
     @GetMapping("{id}/history")
     @Operation(responses = {
             @ApiResponse(description = "Success", responseCode = "200"),

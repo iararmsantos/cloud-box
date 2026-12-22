@@ -20,6 +20,20 @@ spring:
     user: root
     password: root
 
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+    publisher-confirm-type: correlated   # enables publisher confirms
+    publisher-returns: true              # tells you when a message is unroutable
+    template:
+      mandatory: true
+    listener:
+      simple:
+        concurrency: 3
+        max-concurrency: 5
+
 logging:
   level:
     org:

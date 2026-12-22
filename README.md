@@ -119,6 +119,66 @@ Access to virtual machines is scoped per customer. A caller can only list the VM
 ## Vm Lifecycle event
 We will persist any event related to transition of a virtual machine. This event will be saved in the table `vm_audit_event` with the performed action, the date and time, and the old and new value. The data can be grouped by the correlation id if multiple evets happens.
 
+## Asynchronous VM Provisioning (Transactional Outbox)
+
+Creating a VM saves it as `PROVISIONING`. Provisioning then happens asynchronously through RabbitMQ, and the VM moves to `STOPPED` when it completes.
+
+### Flow
+
+1. `POST /api/vms` saves the VM and an `outbox_event` row in one database transaction.
+2. `OutboxPublisher` reads pending events and publishes them to RabbitMQ.
+3. After the broker confirms a message, the publisher sets `published_at`.
+4. `VmProvisioningListener` consumes the message and simulates provisioning (5 seconds).
+5. `VmService.markProvisioned` records the event in `processed_event`, updates the VM and writes an audit event.
+
+### Tables
+
+| Table | Purpose |
+|---|---|
+| `outbox_event` | Messages to publish, with `retry_count`, `created_at` and `published_at` |
+| `processed_event` | Events already handled by the consumer (`event_id` is unique) |
+
+### Publishing and retries
+
+- The publisher runs 5 seconds after its previous run finishes, taking up to 50 events, oldest first.
+- A publication fails if sending throws, the broker does not confirm within 5 seconds, rejects the message, or returns it as unroutable.
+- Each failure increments `retry_count`. After 10 failures the event is no longer picked up.
+
+Required configuration (plus `@EnableScheduling` on the application class):
+
+### Delivery guarantees
+
+The outbox does **not** provide exactly-once delivery, because MySQL and RabbitMQ cannot commit together. For example, the application can crash after the broker accepts a message but before `published_at` is saved, so the message is sent again.
+
+The consumer is therefore idempotent: the unique `event_id` in `processed_event` is inserted in the same transaction as the VM update. This prevents applying the database change twice, but two concurrent consumers can both run the provisioning step.
+
+### Monitoring
+
+`GET /api/outbox/metrics` (admin role required) returns:
+
+```json
+{
+  "pendingEvents": 2,
+  "failedAttempts": 7,
+  "oldestPendingAgeSeconds": 45
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `pendingEvents` | Unpublished events, including exhausted ones |
+| `failedAttempts` | Sum of `retry_count` across all rows |
+| `oldestPendingAgeSeconds` | Age of the oldest unpublished event, or 0 if there is none |
+
+The same values are logged every 60 seconds.
+
+### Known limitations
+
+- The publisher assumes a single application instance.
+- Retries use no backoff, and exhausted events need manual action.
+- No dead-letter queue is described for messages the consumer repeatedly fails to process.
+- The listener treats every `DataIntegrityViolationException` as a duplicate, which can hide other errors.
+
 ### Test authentication (temporary)
 
 Real authentication is not implemented yet. For development and tests, the caller is identified by the `X-Test-User` request header, which `AuthenticationFilter` resolves through `TestUserRegistry`:
@@ -193,8 +253,6 @@ src/mainjava/com/dgb/cloudbox/
 
 ## Future Improvements
 
-- Repository integration tests
-- Database migrations
 - Authentication and authorization
 - Concurrent lifecycle operation handling
 - Asynchronous provisioning

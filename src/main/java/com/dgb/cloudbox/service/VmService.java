@@ -1,5 +1,7 @@
 package com.dgb.cloudbox.service;
 
+import com.dgb.cloudbox.messaging.OutboxEvent;
+import com.dgb.cloudbox.messaging.ProcessedEvent;
 import com.dgb.cloudbox.dto.VirtualMachineMapper;
 import com.dgb.cloudbox.dto.VmRequest;
 import com.dgb.cloudbox.dto.VmResponse;
@@ -8,23 +10,32 @@ import com.dgb.cloudbox.entity.VmAuditAction;
 import com.dgb.cloudbox.entity.VmAuditEvent;
 import com.dgb.cloudbox.entity.VmStatus;
 import com.dgb.cloudbox.exception.ResourceNotFoundException;
+import com.dgb.cloudbox.repository.OutboxEventRepository;
+import com.dgb.cloudbox.repository.ProcessedEventRepository;
 import com.dgb.cloudbox.repository.VmRepository;
-import jakarta.transaction.Transactional;
 import org.apache.coyote.BadRequestException;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
 import java.util.UUID;
 
 @Service
 public class VmService {
     private final VmRepository vmRepository;
     private final VmAuditEventService vmAuditEventService;
+    private final ProcessedEventRepository processedEventRepository;
+    private final OutboxEventRepository outboxRepository;
 
-    public VmService(VmRepository vmRepository, VmAuditEventService vmAuditEventService) {
+    public VmService(VmRepository vmRepository, VmAuditEventService vmAuditEventService,
+                     ProcessedEventRepository processedEventRepository, OutboxEventRepository outboxRepository) {
         this.vmRepository = vmRepository;
         this.vmAuditEventService = vmAuditEventService;
+        this.processedEventRepository = processedEventRepository;
+        this.outboxRepository = outboxRepository;
     }
 
     /**
@@ -34,10 +45,16 @@ public class VmService {
      *
      * @return the Virtual Machine Response
      */
+    @Transactional
     public VmResponse createVm(VmRequest request) {
         VirtualMachine entity = VirtualMachineMapper.mapTo(request);
 
-        return VmResponse.mapTo(vmRepository.save(entity));
+        VirtualMachine savedEntity = vmRepository.save(entity);
+
+        // Record that a message needs sending. It commits or rolls back with the VM.
+        outboxRepository.save(new OutboxEvent(UUID.randomUUID().toString(), savedEntity.getId()));
+
+        return VmResponse.mapTo(savedEntity);
     }
 
     /**
@@ -170,14 +187,20 @@ public class VmService {
     /**
      * Provisioning a virtual machine.
      *
-     * @param id of a Virtual Machine.
+     * @param vmId of a Virtual Machine.
+     * @param eventId the event id registered in RabbitMQ for concurrency
      *
      * @return the Virtual Machine Response provisioned
      */
     @Transactional
-    public VmResponse markProvisioned(Long id) throws BadRequestException {
+    public VmResponse markProvisioned(Long vmId, String eventId) throws BadRequestException {
+
         String correlationId = UUID.randomUUID().toString();
-        VirtualMachine entity = findVmOrThrow(id);
+        VirtualMachine entity = findVmOrThrow(vmId);
+        // 1. Claim the event. saveAndFlush forces the INSERT now, so a duplicate
+        //    fails here, before any business change is made.
+        processedEventRepository.saveAndFlush(new ProcessedEvent(eventId, vmId));
+
         VmStatus oldStatus = entity.getStatus();
 
         entity.completeProvisioning();
